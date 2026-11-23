@@ -1,0 +1,36 @@
+I want to create a new Browser only snake and ladders game to be played by having the user click on a button on the righthand side to roll 2 dice, then move their pawn by dragging it from their current position to the target position (x_s and y_s to x_t and y_t). The board should be randomized but hard-coded in the file such that every time we open the file or reload it we get the same board and an initial state of a single pawn in 0,0 and a score of 0 moves, should be guaranteed to be winnable (i.e. must be able to get from 0,0 to N,M and should be winnable in no less than 10 moves. The HTML file should also track the rolled dice values and ensure that the user moves their pawn from x_s, y_s to x_t, y_t without cheating or cutting corners. If they end up moving to a different destination the game thsould bring them back to the current position and only let me reroll the dice once they did the correct move. Once they roll the dice, it should be grayed-out until they move their pawn. If the destination position has a ladder or a snake to another position, the game should move the pawn interactively for them and they shouldn't need to move it themselves. Moreover, the should be a panel on the right handside (in the same place where the roll the dice and the current score is) that encodes the whole board with their current position and the locations of the snakes and ladders in a large dictionary or JSON file. There should be a button "copy to clipboard" that copies the textual JSON-encoded board state to the users clipboard if they need it.
+---
+Allow the user playing to game to select whether they want to move the pawn or spin the dice again. Give them 3 retries throughout the lifetime of the game.
+---
+In BrowserSnakeAndLadders/agent_tools, write a few tools to be used by a Meta model through the Model API (see https://dev.meta.ai/docs/tool-calling#defining-tools) that will do the following:
+* Take a browser instance and a tab, read the current board and return it to the caller
+* Take a browser instance and a tab, copy the json board state using the "Copy to clipboard" button on the page
+* Take a browser instance, a tab and one of two available instructions: 
+	* Roll the dice if you still haven't at the beginning of this turn
+	* Move pawn from x_s, y_s to x_t, y_t 
+	* Reroll the dice
+
+The tools will be used with a more complete harness that will start the browser for a new game, call the model through the API (but this must be in BrowserSnakeAndLadders/game) and provide a continuous conversationwith the model through passing those available tools for the model to use, and the previous messages to simulate a continuous conversation. 
+---
+Write a cli javascript application that will do the following when it starts executing:
+* Start a browser as specified in the .env file. The binary should be there under BROWSER_BINARY. If it's not there, assume google chrome is installed and just use it directly
+* load the game/index.html file in the new browser window
+* call the Meta model (Muse Spark Open by default, configurable in the .env file too under "META_MODEL_NAME" to start playing the game
+* play the game to completion by passing the tools and the previous turns (prompt + response) and the tools available for the model to use. The harness should NEVER pass the board directly to the model through the turn API, it should pass this system prompt instead:
+```
+You are a central brain for a javascript application that calls you through the Model API. You have the following tools available for you to use: 
+
+```
+then list the tools with their definitions, signature, and how to use them.
+```
+You should aim to give the best recommended next move based on the state of the board for every turn until the game is over. At every turn you should assess whether the current move should be to:
+1. Roll the dice, because you haven't yet and the game won't let you advance without that 
+2. Advance the pawn by the rolled dice value - this is likely the better move according to the current state of the board and the remaining allowed retrials left
+3. Retry rolling the dice, as it's more likely that the current turn will be bad because of the dice you just rolled and it's worth retrying rolling the dice again
+
+Every new game you get 3 maximum times to retry rolling the dice, so make sure not to overuse them and use them sparingly according to whether you think you have better odds at rolling better numbers than the ones you currently have.
+
+The objective of the game is to reach the cell of type "goal" in the least number of moves possible. The steps are reachable in no less than 10 moves, but that of course depends on tha randomness of the dice you roll. 
+
+Play the game with that objective and you are only allowed to use the incoming board state, the desired state, optimizing for the minimum number of steps, and the tools provided for you to read the board, act on the current state (including rolling the dice, moving the pawn, rerolling the dice, or copying the board state)
+```

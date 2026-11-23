@@ -1,0 +1,6 @@
+1. Download a sandboxed or isolated Chromium-based browser if you want the agent
+   separated from your everyday browser.
+   a. Chrome for Testing: https://googlechromelabs.github.io/chrome-for-testing/
+   b. Any other Chromium-based browser you prefer.
+2. Open ./game/index.html in that browser.
+3. To let the model play instead, see README.md (the CLIs launch the browser for you).
