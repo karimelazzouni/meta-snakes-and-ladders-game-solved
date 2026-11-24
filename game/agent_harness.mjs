@@ -20,7 +20,17 @@
  * What the model gets up front is the system prompt built below.
  *
  * Usage:
- *   node game/agent_harness.mjs [--max-turns 250] [--model <id>] [--keep-open]
+ *   node game/agent_harness.mjs [--max-turns 250] [--model <id>] [--api chat|responses] [--keep-open]
+ *
+ * Model-interaction paradigm (--api, or META_MODEL_API_PARADIGM):
+ *   chat (default) — Chat Completions; the full previous-turn history is
+ *     resent every request. Portable across OpenAI-compatible APIs and no
+ *     conversation state is stored server-side.
+ *   responses — Responses API; previous_response_id threads a native
+ *     multi-turn conversation with reasoning preserved and only new items
+ *     sent per turn (better token efficiency). Cost: the spec is Meta/
+ *     OpenAI-only (vendor lock-in) and the conversation state is stored
+ *     on the vendor's server (privacy / leaked-state trade-off).
  *
  * Config (root .env or environment):
  *   META_MODEL_API_KEY  required
@@ -36,12 +46,13 @@
 "use strict";
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join, basename } from "node:path";
 
 import { connectToGame } from "../agent_tools/cdp.mjs";
-import { createGameTools, TOOL_DEFINITIONS } from "../agent_tools/tools.mjs";
+import { createGameTools, TOOL_DEFINITIONS, RESPONSES_TOOL_DEFINITIONS } from "../agent_tools/tools.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(HERE, "..");
@@ -66,14 +77,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* ---------------- config ---------------- */
 
-function parseArgs(argv) {
-  const out = { maxTurns: 250, keepOpen: false, model: null };
+export const API_PARADIGMS = ["chat", "responses"];
+export function parseArgs(argv) {
+  const out = { maxTurns: 250, keepOpen: false, model: null, api: "chat" };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--max-turns") out.maxTurns = Number(argv[++i]);
     else if (argv[i] === "--model") out.model = argv[++i];
+    else if (argv[i] === "--api") out.api = argv[++i];
     else if (argv[i] === "--keep-open") out.keepOpen = true;
     else if (argv[i] === "--help" || argv[i] === "-h") out.help = true;
     else throw new Error(`Unknown argument: ${argv[i]}`);
+  }
+  out.api = String(out.api || "chat").toLowerCase();
+  if (!API_PARADIGMS.includes(out.api)) {
+    throw new Error(`--api must be one of: ${API_PARADIGMS.join(", ")} (got: ${out.api})`);
   }
   return out;
 }
@@ -182,6 +199,62 @@ async function chatCompletion({ apiBase, apiKey, model, messages, tools }) {
   return res.json();
 }
 
+/* ---------------- Meta Model API (Responses) ----------------
+ * The alternate paradigm (--api responses): native multi-turn conversations
+ * with reasoning preserved across tool turns. Context travels via
+ * previous_response_id — the server stores the conversation and each request
+ * sends only the new items. Trade-off (accepted when you opt in): the spec is
+ * Meta/OpenAI-only (vendor lock-in) and conversation state lives on a
+ * third-party server instead of only in this process (privacy/state).
+ */
+
+async function responsesCreate({ apiBase, apiKey, model, input, previousResponseId, tools }) {
+  const res = await fetch(`${apiBase}/responses`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      input,
+      ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+      tools,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Model API (Responses) HTTP ${res.status}: ${(await res.text()).slice(0, 600)}`);
+  }
+  return res.json();
+}
+
+export function buildResponsesInitialInput(systemPrompt, kickoff) {
+  const msg = (role, text) => ({
+    type: "message",
+    role,
+    content: [{ type: "input_text", text }],
+  });
+  return [msg("system", systemPrompt), msg("user", kickoff)];
+}
+
+export function getResponseFunctionCalls(response) {
+  return (response?.output || []).filter((item) => item.type === "function_call");
+}
+
+export function getResponseText(response) {
+  return (response?.output || [])
+    .filter((item) => item.type === "message")
+    .flatMap((item) => item.content || [])
+    .filter((c) => c.type === "output_text")
+    .map((c) => c.text)
+    .join("\n");
+}
+
+export function toFunctionCallOutputs(toolCalls, results) {
+  return toolCalls.map((call, i) => ({
+    type: "function_call_output",
+    call_id: call.call_id,
+    output: JSON.stringify(results[i]),
+  }));
+}
+
 /* ---------------- main: the continuous-conversation game loop ---------------- */
 
 /**
@@ -193,7 +266,11 @@ async function chatCompletion({ apiBase, apiKey, model, messages, tools }) {
  * @returns {Promise<{won:boolean, moves:number, retriesUsed:number,
  *   modelTurns:number, model:string, transcriptPath:string}>}
  */
-export async function runGame({ maxTurns = 250, model = null, keepOpen = false, log = console.log } = {}) {
+export async function runGame({ maxTurns = 250, model = null, keepOpen = false, log = console.log, api = null } = {}) {
+  const apiParadigm = String(api || process.env.META_MODEL_API_PARADIGM || "chat").toLowerCase();
+  if (!API_PARADIGMS.includes(apiParadigm)) {
+    throw new Error(`api paradigm must be one of: ${API_PARADIGMS.join(", ")} (got: ${apiParadigm})`);
+  }
   loadEnvFile(join(PROJECT_ROOT, ".env"));
   const apiKey = process.env.META_MODEL_API_KEY || process.env.MODEL_API_KEY;
   if (!apiKey) throw new Error("META_MODEL_API_KEY is not set (env or project-root .env).");
@@ -221,60 +298,133 @@ export async function runGame({ maxTurns = 250, model = null, keepOpen = false, 
     log(`connected to game tab: ${browser.target.url}`);
     const tools = createGameTools(browser, tab);
 
-    // The continuous conversation. Every request carries these previous turns
-    // plus the tool definitions. NOTE: no board state is ever written into a
-    // message here — board state reaches the model only inside tool results.
-    const messages = [
-      { role: "system", content: buildSystemPrompt() },
-      {
-        role: "user",
-        content:
-          "A new game has started in the browser. Play it to completion: at every turn, first read the board " +
-          "with your tools, then choose to roll the dice, move the pawn, or (sparingly) retry rolling the dice.",
-      },
-    ];
+    // Flush the transcript to disk asynchronously after EVERY turn, so a
+    // stalled, killed, or crashed run still leaves a current transcript.
+    // Writes are serialised on a promise queue (never overlapping, never
+    // blocking the game loop); the queue is awaited once at the end.
+    const transcriptPath = join(HERE, "agent_transcript.json");
+    let transcriptWriteQueue = Promise.resolve();
+    const scheduleTranscriptFlush = (snapshot) => {
+      // Serialise now so later mutation of the live arrays can't leak in.
+      const text = JSON.stringify(snapshot, null, 2);
+      transcriptWriteQueue = transcriptWriteQueue
+        .then(() => writeFile(transcriptPath, text))
+        .catch((err) => log(`warning: async transcript flush failed: ${err.message}`));
+    };
+
+    const systemPrompt = buildSystemPrompt();
+    const kickoff =
+      "A new game has started in the browser. Play it to completion: at every turn, first read the board " +
+      "with your tools, then choose to roll the dice, move the pawn, or (sparingly) retry rolling the dice.";
 
     let won = false;
     let turnsUsed = 0;
-    for (let turn = 1; turn <= maxTurns; turn++) {
-      turnsUsed = turn;
-      const response = await chatCompletion({
-        apiBase, apiKey, model: apiModel, messages, tools: tools.definitions,
-      });
-      const message = response.choices?.[0]?.message;
-      if (!message) throw new Error("Model API returned no message: " + JSON.stringify(response).slice(0, 400));
+    let transcript;
 
-      messages.push(message); // previous turns are passed on the next request
-      if (message.content) log(`\n[turn ${turn}] model: ${message.content}`);
-
-      const toolCalls = message.tool_calls || [];
-      if (toolCalls.length === 0) {
-        const check = await tools.execute("get_current_board", {});
-        if (check.board?.status === "won") { won = true; break; }
-        messages.push({
-          role: "user",
-          content: "Continue: use your tools to read the board and take the best next action until the game is over.",
+    if (apiParadigm === "responses") {
+      // Responses paradigm: previous_response_id threads the conversation on
+      // the server; each request sends only the new input items (the first
+      // request sends the system prompt + kickoff). Reasoning is preserved
+      // across tool turns by the API.
+      log("api paradigm: responses (previous_response_id, server-managed history)");
+      const responsesLog = [];
+      let previousResponseId = null;
+      let nextInput = buildResponsesInitialInput(systemPrompt, kickoff);
+      for (let turn = 1; turn <= maxTurns; turn++) {
+        turnsUsed = turn;
+        const response = await responsesCreate({
+          apiBase, apiKey, model: apiModel,
+          input: nextInput, previousResponseId, tools: RESPONSES_TOOL_DEFINITIONS,
         });
-        continue;
-      }
+        if (!response?.id) throw new Error("Responses API returned no id: " + JSON.stringify(response).slice(0, 400));
+        previousResponseId = response.id;
+        responsesLog.push({ requestInput: nextInput, responseId: response.id, output: response.output || [] });
 
-      for (const call of toolCalls) {
-        const result = await tools.execute(call.function.name, call.function.arguments);
-        const summary = result.board
-          ? ` -> #${result.board.currentPosition.index} (${result.board.currentPosition.x}, ${result.board.currentPosition.y}), moves=${result.board.scoreMoves}, status=${result.board.status}` +
-            (result.board.pendingTarget ? `, target=#${result.board.pendingTarget.index}` : "") +
-            (result.ok ? "" : `, ERROR: ${result.error}`)
-          : ` -> ${result.ok ? "ok" : "ERROR: " + result.error}`;
-        log(`[turn ${turn}] tool ${call.function.name}(${call.function.arguments})${summary}`);
-        messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
-        if (result.board?.status === "won") won = true;
+        const text = getResponseText(response);
+        if (text) log(`\n[turn ${turn}] model: ${text}`);
+
+        const toolCalls = getResponseFunctionCalls(response);
+        if (toolCalls.length === 0) {
+          const check = await tools.execute("get_current_board", {});
+          if (check.board?.status === "won") { won = true; break; }
+          nextInput = [{
+            type: "message", role: "user",
+            content: [{ type: "input_text", text: "Continue: use your tools to read the board and take the best next action until the game is over." }],
+          }];
+          scheduleTranscriptFlush({ model: apiModel, browser: binary, paradigm: "responses", updatedAt: new Date().toISOString(), turnsUsed, turns: [...responsesLog] });
+          continue;
+        }
+
+        const results = [];
+        for (const call of toolCalls) {
+          const result = await tools.execute(call.name, call.arguments);
+          results.push(result);
+          const summary = result.board
+            ? ` -> #${result.board.currentPosition.index} (${result.board.currentPosition.x}, ${result.board.currentPosition.y}), moves=${result.board.scoreMoves}, status=${result.board.status}` +
+              (result.board.pendingTarget ? `, target=#${result.board.pendingTarget.index}` : "") +
+              (result.ok ? "" : `, ERROR: ${result.error}`)
+            : ` -> ${result.ok ? "ok" : "ERROR: " + result.error}`;
+          log(`[turn ${turn}] tool ${call.name}(${call.arguments})${summary}`);
+          if (result.board?.status === "won") won = true;
+        }
+        scheduleTranscriptFlush({ model: apiModel, browser: binary, paradigm: "responses", updatedAt: new Date().toISOString(), turnsUsed, turns: [...responsesLog] });
+        if (won) break;
+        nextInput = toFunctionCallOutputs(toolCalls, results);
       }
-      if (won) break;
+      transcript = { paradigm: "responses", turns: responsesLog };
+    } else {
+      // Chat paradigm (default): every request carries the tool definitions
+      // plus the previous turns (prompt + responses). NOTE: no board state is
+      // ever written into a message here — state reaches the model only
+      // inside tool results.
+      log("api paradigm: chat (chat completions, full history resent each turn)");
+      const messages = [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: kickoff },
+      ];
+      for (let turn = 1; turn <= maxTurns; turn++) {
+        turnsUsed = turn;
+        const response = await chatCompletion({
+          apiBase, apiKey, model: apiModel, messages, tools: tools.definitions,
+        });
+        const message = response.choices?.[0]?.message;
+        if (!message) throw new Error("Model API returned no message: " + JSON.stringify(response).slice(0, 400));
+
+        messages.push(message); // previous turns are passed on the next request
+        if (message.content) log(`\n[turn ${turn}] model: ${message.content}`);
+
+        const toolCalls = message.tool_calls || [];
+        if (toolCalls.length === 0) {
+          const check = await tools.execute("get_current_board", {});
+          if (check.board?.status === "won") { won = true; break; }
+          messages.push({
+            role: "user",
+            content: "Continue: use your tools to read the board and take the best next action until the game is over.",
+          });
+          scheduleTranscriptFlush({ model: apiModel, browser: binary, paradigm: "chat", updatedAt: new Date().toISOString(), turnsUsed, turns: [...messages] });
+          continue;
+        }
+
+        for (const call of toolCalls) {
+          const result = await tools.execute(call.function.name, call.function.arguments);
+          const summary = result.board
+            ? ` -> #${result.board.currentPosition.index} (${result.board.currentPosition.x}, ${result.board.currentPosition.y}), moves=${result.board.scoreMoves}, status=${result.board.status}` +
+              (result.board.pendingTarget ? `, target=#${result.board.pendingTarget.index}` : "") +
+              (result.ok ? "" : `, ERROR: ${result.error}`)
+            : ` -> ${result.ok ? "ok" : "ERROR: " + result.error}`;
+          log(`[turn ${turn}] tool ${call.function.name}(${call.function.arguments})${summary}`);
+          messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
+          if (result.board?.status === "won") won = true;
+        }
+        scheduleTranscriptFlush({ model: apiModel, browser: binary, paradigm: "chat", updatedAt: new Date().toISOString(), turnsUsed, turns: [...messages] });
+        if (won) break;
+      }
+      transcript = { paradigm: "chat", turns: messages };
     }
 
     const finalBoard = (await tools.execute("get_current_board", {})).board;
-    const transcriptPath = join(HERE, "agent_transcript.json");
-    writeFileSync(transcriptPath, JSON.stringify({ model: apiModel, browser: binary, messages }, null, 2));
+    scheduleTranscriptFlush({ model: apiModel, browser: binary, ...transcript, updatedAt: new Date().toISOString(), turnsUsed });
+    await transcriptWriteQueue; // drain pending per-turn flushes before returning
     log(`\ntranscript saved to ${transcriptPath}`);
     browser.close();
     return {
@@ -283,6 +433,7 @@ export async function runGame({ maxTurns = 250, model = null, keepOpen = false, 
       retriesUsed: finalBoard?.retries?.used ?? 0,
       modelTurns: turnsUsed,
       model: apiModel,
+      api: apiParadigm,
       transcriptPath,
     };
   } finally {
@@ -294,10 +445,10 @@ export async function runGame({ maxTurns = 250, model = null, keepOpen = false, 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("Usage: node game/agent_harness.mjs [--max-turns 250] [--model <id>] [--keep-open]");
+    console.log("Usage: node game/agent_harness.mjs [--max-turns 250] [--model <id>] [--api chat|responses] [--keep-open]\n  --api chat (default): Chat Completions, full history resent each turn (portable, no server state)\n  --api responses: Responses API, previous_response_id threading (token-efficient, reasoning preserved; Meta/OpenAI only, server-stored state)");
     return;
   }
-  const result = await runGame({ maxTurns: args.maxTurns, model: args.model, keepOpen: args.keepOpen });
+  const result = await runGame({ maxTurns: args.maxTurns, model: args.model, keepOpen: args.keepOpen, api: args.api });
   if (result.won) console.log(`🏁 Game won in ${result.moves} moves (${result.retriesUsed} retries used, ${result.modelTurns} model turns).`);
   else {
     console.error(`Game not won within ${args.maxTurns} model turns (${result.moves} moves made).`);

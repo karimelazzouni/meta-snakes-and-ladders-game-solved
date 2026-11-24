@@ -40,13 +40,25 @@ spend at most 20 "Spin again" retries per game, and land exactly on square
 
 ```bash
 node game/agent_harness.mjs                 # one full game; --help for flags
+node game/agent_harness.mjs --api responses # Responses API instead of Chat Completions
 node game/agent_harness.mjs --keep-open     # leave the browser open afterwards
 ```
 
 The harness launches the browser (throwaway profile + CDP port), then holds a
-continuous Chat Completions conversation: every request sends the tool
-definitions and all previous turns; the board is **never** embedded in a
-message — the model sees state only via tool results (`get_current_board`,
+continuous conversation with the model. Two interaction paradigms are
+supported via `--api`:
+
+- **`chat` (default)** — Chat Completions: every request sends the tool
+  definitions and all previous turns. Portable across OpenAI-compatible APIs;
+  no conversation state is stored server-side.
+- **`responses`** — Responses API: `previous_response_id` threads a native
+  multi-turn conversation, only new items are sent per turn, and reasoning is
+  preserved across tool turns (better token efficiency). Trade-off: the spec
+  is Meta/OpenAI-only (vendor lock-in) and the conversation state is stored
+  on the vendor's server.
+
+Either way, the board is **never** embedded in a message by the harness — the
+model sees state only via tool results (`get_current_board`,
 `execute_game_instruction` in `agent_tools/tools.mjs`). The conversation is
 saved to `game/agent_transcript.json`.
 
@@ -55,6 +67,7 @@ saved to `game/agent_transcript.json`.
 ```bash
 node game/intelligence_test.mjs        # 20 games (the maximum)
 node game/intelligence_test.mjs 5      # 5 games
+node game/intelligence_test.mjs 5 --api responses   # same, via the Responses API
 ```
 
 Each run is a fresh browser + fresh game. It prints per-run moves, win rate,

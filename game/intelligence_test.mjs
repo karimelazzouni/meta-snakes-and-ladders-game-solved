@@ -33,8 +33,10 @@ export const MAX_RUNS = 20;
 export function parseRunCount(argv) {
   let runs = MAX_RUNS;
   let maxTurns = 250;
+  let api = "chat";
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--max-turns") maxTurns = Number(argv[++i]);
+    else if (argv[i] === "--api") api = String(argv[++i] || "").toLowerCase();
     else if (argv[i] === "--help" || argv[i] === "-h") return { help: true };
     else if (/^\d+$/.test(argv[i])) runs = Number(argv[i]);
     else throw new Error(`Unknown argument: ${argv[i]}`);
@@ -44,7 +46,8 @@ export function parseRunCount(argv) {
     console.warn(`Requested ${runs} runs — capped at the maximum of ${MAX_RUNS}.`);
     runs = MAX_RUNS;
   }
-  return { runs, maxTurns };
+  if (!["chat", "responses"].includes(api)) throw new Error(`--api must be chat or responses (got: ${api})`);
+  return { runs, maxTurns, api };
 }
 
 const average = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
@@ -55,7 +58,7 @@ const average = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length :
  *   winRate:number, averageMoves:number|null, averageMovesAllRuns:number|null,
  *   averageRetriesUsed:number|null, minMoves:number|null, maxMoves:number|null}>}
  */
-export async function runIntelligenceTest(runs = MAX_RUNS, { maxTurns = 250, log = console.log } = {}) {
+export async function runIntelligenceTest(runs = MAX_RUNS, { maxTurns = 250, log = console.log, api = "chat" } = {}) {
   if (!Number.isInteger(runs) || runs < 1) throw new Error(`runs must be a positive integer, got: ${runs}`);
   runs = Math.min(runs, MAX_RUNS);
 
@@ -63,7 +66,7 @@ export async function runIntelligenceTest(runs = MAX_RUNS, { maxTurns = 250, log
   for (let i = 1; i <= runs; i++) {
     log(`\n===== intelligence run ${i}/${runs} =====`);
     try {
-      const result = await runGame({ maxTurns, log });
+      const result = await runGame({ maxTurns, log, api });
       games.push({ run: i, ...result });
       log(`run ${i}: ${result.won ? "WON" : "not won"} in ${result.moves} moves (${result.retriesUsed} retries, ${result.modelTurns} model turns)`);
     } catch (err) {
@@ -76,6 +79,7 @@ export async function runIntelligenceTest(runs = MAX_RUNS, { maxTurns = 250, log
   const allMoves = games.filter((g) => Number.isFinite(g.moves)).map((g) => g.moves);
   const summary = {
     model: games.find((g) => g.model)?.model ?? null,
+    api,
     runs,
     games,
     wins: wonGames.length,
@@ -90,7 +94,7 @@ export async function runIntelligenceTest(runs = MAX_RUNS, { maxTurns = 250, log
   };
 
   log("\n===== intelligence test summary =====");
-  log(`model: ${summary.model}`);
+  log(`model: ${summary.model}  api paradigm: ${summary.api}`);
   log(`runs: ${summary.runs}, won: ${summary.wins} (${(summary.winRate * 100).toFixed(0)}%)`);
   log(`average moves per won game: ${summary.averageMoves?.toFixed(2) ?? "n/a"} (theoretical minimum: 10)`);
   log(`average moves over all runs: ${summary.averageMovesAllRuns?.toFixed(2) ?? "n/a"}`);
@@ -108,10 +112,10 @@ export async function runIntelligenceTest(runs = MAX_RUNS, { maxTurns = 250, log
 async function main() {
   const parsed = parseRunCount(process.argv.slice(2));
   if (parsed.help) {
-    console.log("Usage: node game/intelligence_test.mjs [runs] [--max-turns 250]   (runs: default 20, max 20)");
+    console.log("Usage: node game/intelligence_test.mjs [runs] [--max-turns 250] [--api chat|responses]   (runs: default 20, max 20)");
     return;
   }
-  const summary = await runIntelligenceTest(parsed.runs, { maxTurns: parsed.maxTurns });
+  const summary = await runIntelligenceTest(parsed.runs, { maxTurns: parsed.maxTurns, api: parsed.api });
   if (summary.wins === 0) process.exitCode = 1;
 }
 
