@@ -157,10 +157,26 @@ async function main() {
 
   let state = await readState();
   console.log(`start: square #${state.currentPosition.index} at (${state.currentPosition.x}, ${state.currentPosition.y}), moves=${state.scoreMoves}`);
+  let unwinnable = false;
 
   for (let turn = 0; turn < MAX_MOVES; turn++) {
     state = await readState();
     if (state.status === "won") break;
+
+    // Termination check: square #142 is one step before the goal (#143), so
+    // winning would require a dice total of exactly 1. Two dice always total
+    // at least 2, so every roll from here overshoots, counts as a move, and
+    // leaves the pawn on #142 forever. Stop instead of looping pointlessly.
+    const goalIndex = state.board.totalSquares - 1;
+    if (state.currentPosition.index === goalIndex - 1) {
+      unwinnable = true;
+      console.log(
+        `⛔ Unwinnable state: pawn is on #${state.currentPosition.index}, one step from the goal (#${goalIndex}), ` +
+        `but the exact roll needed is 1 and two dice cannot total 1. Terminating after ${state.scoreMoves} moves.`,
+      );
+      break;
+    }
+
     if (state.status === "snake-or-ladder") { await sleep(1500); continue; }
 
     // 1) Roll the two dice (real mouse click on the button, via CDP Input).
@@ -220,6 +236,9 @@ async function main() {
   state = await readState();
   if (state.status === "won") {
     console.log(`🏁 WON in ${state.scoreMoves} moves.`);
+  } else if (unwinnable) {
+    console.log(`terminated: unwinnable at square #${state.currentPosition.index} after ${state.scoreMoves} moves.`);
+    process.exitCode = 1;
   } else {
     console.log(`stopped after ${MAX_MOVES} turns: square #${state.currentPosition.index}, moves=${state.scoreMoves}, status=${state.status}`);
     process.exitCode = 1;
