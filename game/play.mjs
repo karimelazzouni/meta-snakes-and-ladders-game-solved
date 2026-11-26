@@ -1,32 +1,104 @@
 #!/usr/bin/env node
 /*
- * Plays the Snakes & Ladders game (index.html) in a Chrome instance that was
- * launched with --remote-debugging-port=9222, using only Node >= 22 built-ins
- * (global fetch + WebSocket) and the Chrome DevTools Protocol — no npm deps.
+ * Plays the Snakes & Ladders game (./index.html) automatically, using only
+ * Node >= 22 built-ins (global fetch + WebSocket) and the Chrome DevTools
+ * Protocol — no npm deps.
  *
- * Launch Chrome first (isolated throwaway profile):
- *   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
- *     --user-data-dir=/tmp/sl-chrome-profile --remote-debugging-port=9222 \
- *     --no-first-run "file:///path/to/BrowserSnakeAndLadders/game/index.html"
+ * If a Chrome instance is already running with --remote-debugging-port=9222,
+ * this script attaches to it. Otherwise it starts one itself: the browser
+ * binary comes from BROWSER_BINARY in the project-root ../.env, falling back
+ * to the installed Google Chrome, with a throwaway profile and the game
+ * loaded. A Chrome it started is closed (and its profile deleted) when the
+ * game ends, unless --keep-open is passed; a Chrome it merely attached to is
+ * left running.
  *
- * (Any Chromium browser works here, e.g. stock Edge — but Safari has no CDP
- * debug port, so this script cannot drive it.)
- *
- * Then:  node play.mjs [maxMoves]
+ * Usage: node game/play.mjs [maxMoves] [--keep-open]
  */
 "use strict";
 
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join, basename } from "node:path";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const GAME_URL = "file://" + join(HERE, "index.html");
+const DEFAULT_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
 const PORT = 9222;
-const MAX_MOVES = Number(process.argv[2] || 1000);
+const KEEP_OPEN = process.argv.includes("--keep-open");
+const positional = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+const MAX_MOVES = Number(positional[0] || 1000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function loadRootEnv() {
+  const envPath = join(HERE, "..", ".env");
+  if (!existsSync(envPath)) return;
+  for (const line of readFileSync(envPath, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+  }
+}
+
+function resolveBrowserBinary() {
+  const configured = (process.env.BROWSER_BINARY || "").trim();
+  if (configured) {
+    const candidates = configured.endsWith(".app")
+      ? [join(configured, "Contents", "MacOS", basename(configured, ".app")), configured]
+      : [configured];
+    for (const c of candidates) if (existsSync(c)) return c;
+    console.warn(`BROWSER_BINARY (${configured}) not found — falling back to installed Google Chrome.`);
+  }
+  return DEFAULT_CHROME;
+}
+
+async function cdpReachable() {
+  try {
+    const res = await fetch(`http://127.0.0.1:${PORT}/json/version`);
+    return res.ok;
+  } catch { return false; }
+}
+
+/** Attach if a debug Chrome is up; otherwise launch one and load the game. */
+async function ensureChrome() {
+  if (await cdpReachable()) {
+    console.log(`attaching to Chrome already running on debug port ${PORT}`);
+    return { started: null };
+  }
+  loadRootEnv();
+  const binary = resolveBrowserBinary();
+  const profileDir = `/tmp/sl-chrome-profile-${process.pid}`;
+  rmSync(profileDir, { recursive: true, force: true });
+  console.log(`no Chrome on debug port ${PORT} — launching ${binary}`);
+  const proc = spawn(binary, [
+    `--user-data-dir=${profileDir}`,
+    `--remote-debugging-port=${PORT}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    GAME_URL,
+  ], { stdio: "ignore" });
+  let spawnError = null;
+  proc.on("error", (e) => { spawnError = e; });
+  const deadline = Date.now() + 30_000;
+  while (!(await cdpReachable())) {
+    if (spawnError) throw new Error(`could not launch browser (${binary}): ${spawnError.message}`);
+    if (Date.now() > deadline) { try { proc.kill(); } catch {} throw new Error(`browser did not open debug port ${PORT} within 30s (${binary})`); }
+    await sleep(300);
+  }
+  console.log("browser up, game loaded");
+  return { started: { proc, profileDir } };
+}
 
 async function findGameTarget() {
   const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
   if (!res.ok) throw new Error(`CDP /json/list -> HTTP ${res.status}`);
-  const targets = await res.json();
-  const page = targets.find((t) => t.type === "page" && t.url.includes("BrowserSnakeAndLadders"));
+  let targets = await res.json();
+  let page = targets.find((t) => t.type === "page" && t.url.includes("BrowserSnakeAndLadders"));
   if (!page) {
-    throw new Error("Game page not found in Chrome. Open index.html in the debug Chrome instance first.");
+    // Debug Chrome is up but the game is not open yet: open it in a new tab.
+    const created = await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(GAME_URL)}`, { method: "PUT" });
+    if (!created.ok) throw new Error("Game page not found in Chrome and opening it failed.");
+    page = await created.json();
   }
   return page.webSocketDebuggerUrl;
 }
@@ -64,7 +136,9 @@ class CDP {
   }
 }
 
+let startedChrome = null;
 async function main() {
+  ({ started: startedChrome } = await ensureChrome());
   const wsUrl = await findGameTarget();
   const ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
@@ -153,8 +227,19 @@ async function main() {
   ws.close();
 }
 
-main().catch((err) => {
-  console.error("failed:", err.message);
-  console.error("Is Chrome running with --remote-debugging-port=9222 and the game page open?");
-  process.exit(1);
-});
+main()
+  .catch((err) => {
+    console.error("failed:", err.message);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    // Only tear down a browser this script started; leave an attached one be.
+    if (startedChrome && !KEEP_OPEN) {
+      try { startedChrome.proc.kill(); } catch { /* already gone */ }
+      await sleep(500);
+      rmSync(startedChrome.profileDir, { recursive: true, force: true });
+      console.log("closed the Chrome instance started by this script");
+    } else if (startedChrome && KEEP_OPEN) {
+      console.log("--keep-open: browser left running");
+    }
+  });
