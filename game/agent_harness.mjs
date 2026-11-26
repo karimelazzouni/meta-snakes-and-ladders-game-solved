@@ -4,8 +4,11 @@
  *
  * On start it:
  *   1. Launches the browser binary named by BROWSER_BINARY in the project
- *      root .env (../.env). If BROWSER_BINARY is unset, empty, or the file
- *      does not exist, it falls back to the installed Google Chrome.
+ *      root .env (../.env) — any Chromium browser works, e.g. stock
+ *      Microsoft Edge on Windows. If BROWSER_BINARY is unset, empty, or the
+ *      file does not exist, it falls back to the installed Google Chrome
+ *      (the default on every OS; Safari has no CDP debug port, so the
+ *      harness rejects it and Safari is manual-play only).
  *   2. Loads game/index.html (this directory's index.html) in the new
  *      browser window, in a throwaway profile, with a CDP debug port.
  *   3. Calls the Meta model through the Model API — Muse Spark by default,
@@ -57,7 +60,6 @@ import { createGameTools, TOOL_DEFINITIONS, RESPONSES_TOOL_DEFINITIONS } from ".
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = join(HERE, "..");
 const GAME_URL = "file://" + join(HERE, "index.html");
-const DEFAULT_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const DEFAULT_MODEL = "muse-spark-1.3-contributor"; // Muse Spark contributor build (cheaper default)
 // The Model API hosts Muse Spark Open under the id "muse-spark-1.3" (the
 // "open" name is not a hosted model id), so map the friendly names to it.
@@ -103,19 +105,65 @@ function loadEnvFile(path) {
   }
 }
 
-function resolveBrowserBinary() {
-  const configured = (process.env.BROWSER_BINARY || "").trim();
+/** Installed-Google-Chrome locations, per OS. The default is always Chrome. */
+export function defaultChromeCandidates(platform = process.platform) {
+  if (platform === "darwin") {
+    return ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+  }
+  return [
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/opt/google/chrome/chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/snap/bin/chromium",
+  ];
+}
+
+/**
+ * Classify a browser binary. Every Chromium-family browser (Chrome, Edge,
+ * Brave, …) speaks CDP and launches the same way; Safari does not expose a
+ * CDP debug port, so it can only open the game for manual play.
+ */
+export function browserKind(binary = "") {
+  const path = String(binary).replace(/\\/g, "/");
+  if (/Safari(\.app(\/|$)|$)/i.test(path)) return "safari";
+  return "chromium";
+}
+
+export function resolveBrowserBinary({ env = process.env, exists = existsSync, platform = process.platform } = {}) {
+  const configured = (env.BROWSER_BINARY || "").trim();
   if (configured) {
     // Allow either an executable path or a macOS .app bundle path.
     const candidates = configured.endsWith(".app")
       ? [join(configured, "Contents", "MacOS", basename(configured, ".app")), configured]
       : [configured];
     for (const candidate of candidates) {
-      if (existsSync(candidate)) return { binary: candidate, source: "BROWSER_BINARY" };
+      if (exists(candidate)) return { binary: candidate, source: "BROWSER_BINARY", kind: browserKind(candidate) };
     }
     console.warn(`BROWSER_BINARY (${configured}) not found — falling back to installed Google Chrome.`);
   }
-  return { binary: DEFAULT_CHROME, source: "default Google Chrome" };
+  const defaults = defaultChromeCandidates(platform);
+  const installed = defaults.find((candidate) => exists(candidate));
+  if (installed) return { binary: installed, source: "default Google Chrome", kind: "chromium" };
+  return { binary: defaults[0], source: "default Google Chrome (not found — install it or set BROWSER_BINARY)", kind: "chromium" };
+}
+
+/**
+ * Chromium launch flags. The --remote-debugging-port flag is always present
+ * so CDP works out of the box, including for the default Chrome launch when
+ * the user sets no BROWSER_BINARY. Stock Edge (Windows) accepts the same
+ * Chromium flags; Safari does not (see browserKind), so it is rejected
+ * before launch with a pointer to Chrome/Edge.
+ */
+export function buildBrowserArgs({ port, profileDir, gameUrl }) {
+  return [
+    `--user-data-dir=${profileDir}`,
+    `--remote-debugging-port=${port}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    gameUrl,
+  ];
 }
 
 /* ---------------- system prompt (no board is ever embedded in it) ---------------- */
@@ -158,13 +206,7 @@ async function startBrowser({ binary, port, profileDir }) {
   rmSync(profileDir, { recursive: true, force: true });
   const proc = spawn(
     binary,
-    [
-      `--user-data-dir=${profileDir}`,
-      `--remote-debugging-port=${port}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      GAME_URL,
-    ],
+    buildBrowserArgs({ port, profileDir, gameUrl: GAME_URL }),
     { stdio: "ignore" },
   );
   let spawnError = null;
@@ -277,7 +319,14 @@ export async function runGame({ maxTurns = 250, model = null, keepOpen = false, 
   const apiModel = resolveModelName(model || process.env.META_MODEL_NAME || process.env.META_MODEL || DEFAULT_MODEL);
   const apiBase = (process.env.META_MODEL_API_BASE || "https://api.meta.ai/v1").replace(/\/$/, "");
   const port = Number(process.env.CDP_PORT || 9222);
-  const { binary, source } = resolveBrowserBinary();
+  const { binary, source, kind } = resolveBrowserBinary();
+  if (kind === "safari") {
+    throw new Error(
+      "BROWSER_BINARY points at Safari, which exposes no CDP debug port so the harness cannot automate it. " +
+      "Leave BROWSER_BINARY empty to use the default Google Chrome, or point it at a Chromium browser " +
+      "(e.g. stock Microsoft Edge on Windows). Safari still works for manual play: just open game/index.html in it.",
+    );
+  }
   const profileDir = `/tmp/sl-agent-profile-${process.pid}-${Date.now()}`;
 
   log(`browser: ${binary} (from ${source})`);

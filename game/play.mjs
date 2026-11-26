@@ -9,6 +9,9 @@
  *     --user-data-dir=/tmp/sl-chrome-profile --remote-debugging-port=9222 \
  *     --no-first-run "file:///path/to/BrowserSnakeAndLadders/game/index.html"
  *
+ * (Any Chromium browser works here, e.g. stock Edge — but Safari has no CDP
+ * debug port, so this script cannot drive it.)
+ *
  * Then:  node play.mjs [maxMoves]
  */
 "use strict";

@@ -83,8 +83,9 @@ tab.mouse.up(x, y)
 Provided ways to get one:
 
 - `connectToGame({ port, gameUrl })` from `cdp.mjs` — Chrome/Chromium over
-  CDP (what the harness uses; works with the installed Google Chrome under
-  on machines where some test browsers may be blocked by endpoint-security software).
+  CDP (what the harness uses; works with the installed Google Chrome, or
+  stock Edge on Windows, on machines where some test browsers may be blocked
+  by endpoint-security software). Safari exposes no CDP port and is not supported here.
 - `adaptPlaywrightPage(page)` / `adaptPuppeteerPage(page)` in `tools.mjs`.
 
 A `browser` argument is required by every tool (it identifies the browser

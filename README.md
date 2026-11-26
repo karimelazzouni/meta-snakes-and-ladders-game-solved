@@ -25,9 +25,18 @@ a Chrome-family browser, and a Meta Model API key. Configure via the root
 
 ```ini
 META_MODEL_API_KEY=<your key>
-BROWSER_BINARY=            # empty = installed Google Chrome; or a browser executable / .app path
+BROWSER_BINARY=            # empty = installed Google Chrome (the default on every OS);
+                           # or a browser executable / .app path, e.g. stock Edge on Windows:
+                           # C:\Program Files\Microsoft\Edge\Application\msedge.exe
 META_MODEL_NAME=muse-spark-1.3-contributor   # default (contributor build, cheaper)
 ```
+
+With `BROWSER_BINARY` empty, the harness launches the installed Google
+Chrome and always opens the CDP debug port (`--remote-debugging-port`,
+default 9222), so no browser configuration is needed. Any Chromium browser
+also works via `BROWSER_BINARY` (Chrome, Edge, Brave — they all speak CDP).
+Safari has no CDP debug port, so the harness cannot automate it; Safari is
+manual-play only (it opens `game/index.html` fine).
 
 ## Play it yourself
 
@@ -78,6 +87,7 @@ Start small: every game is many model turns.
 
 ```bash
 node agent_tools/tools.test.mjs   # offline tool tests (fake tab; no browser/API)
+node game/agent_harness.test.mjs  # offline browser-launch tests (no browser/API)
 node --check game/agent_harness.mjs
 ```
 
