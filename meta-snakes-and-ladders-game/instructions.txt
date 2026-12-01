@@ -1,0 +1,40 @@
+Workshop setup — what to download and install before you start
+
+You will build a small agent (a harness + tools) that plays the Snakes &
+Ladders game for you. Install these three things first:
+
+1. Muse (the coding agent you will develop with)
+   - Install Muse following the installation instructions provided for
+     this workshop / your organisation.
+   - Verify it runs:  musecode --version
+
+2. Node.js (the runtime for your harness and tools)
+   - Download the current LTS release (Node 22 or newer) from
+     https://nodejs.org and install it, or use your usual version manager.
+   - Verify:  node --version   (must print v22 or higher)
+
+3. Google Chrome (the browser your harness will drive)
+   - Download and install Google Chrome from https://www.google.com/chrome
+   - Any recent stable version is fine. Your harness will launch it with an
+     isolated profile and a debugging port, so it will not touch your normal
+     Chrome profile, cookies, or history.
+
+Then:
+
+4. Get the game
+   - Open index.html in Chrome to see the game you will be automating.
+     Roll the dice and drag the pawn once or twice so you understand what
+     your agent will have to do.
+
+5. Get a Meta Model API key
+   - You will call a model through the Meta Model API. Keep your key in an
+     environment variable or a local .env file — never commit it to a repo.
+
+6. Build the player (see README.md and AGENTS.md)
+   - Do NOT play the game by clicking it yourself from your agent. Build:
+     a) a harness runtime that starts the browser, calls the model with the
+        available tools and the conversation so far, and executes the tool
+        calls the model returns, and
+     b) tools the model can call: one to read the current board, and one to
+        carry out a single instruction (roll the dice, move the pawn from
+        (x_s, y_s) to (x_t, y_t), or spend a retry to roll again).
