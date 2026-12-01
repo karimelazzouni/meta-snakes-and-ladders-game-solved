@@ -83,11 +83,24 @@ export function cdpTab(cdp) {
  * --remote-debugging-port=<port>, find (or open) the game page, and return
  * { browser, tab } in the shape the game tools expect.
  */
-export async function connectToGame({ port = 9222, urlMarker = "BrowserSnakeAndLadders", gameUrl = null } = {}) {
+/**
+ * Is this CDP target the game page? Matching is deliberately independent of
+ * the repository/folder name (cloning under any name must work): prefer the
+ * exact game URL, then an explicit urlMarker if one was supplied, then any
+ * local page whose URL ends in /index.html.
+ */
+export function isGameTarget(t, { gameUrl = null, urlMarker = null } = {}) {
+  if (!t || t.type !== "page" || typeof t.url !== "string") return false;
+  if (gameUrl && t.url === gameUrl) return true;
+  if (urlMarker && t.url.includes(urlMarker)) return true;
+  return t.url.startsWith("file://") && t.url.split(/[?#]/)[0].endsWith("/index.html");
+}
+
+export async function connectToGame({ port = 9222, urlMarker = null, gameUrl = null } = {}) {
   const listRes = await fetch(`http://127.0.0.1:${port}/json/list`);
   if (!listRes.ok) throw new Error(`CDP /json/list returned HTTP ${listRes.status} — is Chrome running with --remote-debugging-port=${port}?`);
   let targets = await listRes.json();
-  let page = targets.find((t) => t.type === "page" && t.url.includes(urlMarker));
+  let page = targets.find((t) => isGameTarget(t, { gameUrl, urlMarker }));
 
   if (!page && gameUrl) {
     // Chrome requires PUT to open a new target.

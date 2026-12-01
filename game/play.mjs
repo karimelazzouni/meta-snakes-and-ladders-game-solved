@@ -93,7 +93,11 @@ async function findGameTarget() {
   const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
   if (!res.ok) throw new Error(`CDP /json/list -> HTTP ${res.status}`);
   let targets = await res.json();
-  let page = targets.find((t) => t.type === "page" && t.url.includes("BrowserSnakeAndLadders"));
+  // Find the game page without assuming the repository/folder name (this must
+  // work under any clone name): exact game URL first, then any local page
+  // whose URL ends in /index.html.
+  let page = targets.find((t) => t.type === "page" && t.url === GAME_URL)
+    || targets.find((t) => t.type === "page" && t.url.startsWith("file://") && t.url.split(/[?#]/)[0].endsWith("/index.html"));
   if (!page) {
     // Debug Chrome is up but the game is not open yet: open it in a new tab.
     const created = await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(GAME_URL)}`, { method: "PUT" });
