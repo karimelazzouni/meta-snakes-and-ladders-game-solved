@@ -2,3 +2,4 @@
 .DS_Store
 game/agent_transcript.json
 game/intelligence_results.json
+.ec2_connect_guide.md
